@@ -1,0 +1,24 @@
+[project]
+name = "mcp-programming-language-version"
+version = "0.1.0"
+description = "MCP server untuk cek versi bahasa pemrograman dan panduan upgrade"
+readme = "README.md"
+authors = [
+    { name = "gallanpw", email = "gallan.widyanto@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.4.0",
+]
+
+[project.scripts]
+mcp-programming-language-version = "mcp_programming_language_version:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
