@@ -2,6 +2,8 @@
 
 import re
 
+from .latest import line_of
+
 # The version ends up inside shell commands the user may copy, so keep it strict.
 VERSION = re.compile(r"\d+(\.\d+){0,3}(\+\d+)?(-[a-z]+(\.\d+)*)?")
 
@@ -12,8 +14,9 @@ DEFAULT_MANAGERS = {
         "npm": "npm", "pnpm": "npm", "yarn": "npm", "nvm": "manual", "pip": "self", "ruby": "apt",
     },
     "mac": {
-        "node": "fnm", "python": "uv", "java": "sdkman", "dotnet": "dotnetup",
-        "rust": "rustup", "go": "brew", "lua": "brew", "luarocks": "brew", "php": "brew", "ruby": "brew",
+        # sdkman wins when it is there (version_manager); without it, `sdk` commands would fail.
+        "node": "fnm", "python": "uv", "java": "brew", "maven": "brew", "gradle": "brew", "kotlin": "brew",
+        "dotnet": "dotnetup", "rust": "rustup", "go": "brew", "lua": "brew", "luarocks": "brew", "php": "brew", "ruby": "brew",
         "npm": "npm", "pnpm": "npm", "yarn": "npm", "nvm": "manual", "pip": "self",
     },
     "windows": {
@@ -54,6 +57,7 @@ SELF_UPDATE = {
     "dotnetup": ("dotnetup self update", None, "dotnetup"),
     "fnm": ("curl -fsSL https://fnm.vercel.app/install | bash -s -- --skip-shell", "Schniz.fnm", "fnm"),
     "fvm": ("curl -fsSL https://fvm.app/install.sh | bash", None, "fvm"),
+    "rbenv": ('git -C "$(rbenv root)" pull', None, "rbenv ruby-build"),
 }
 
 
@@ -65,7 +69,7 @@ def _extra(tool: str, version: str, system: str, manager: str) -> tuple[list[str
             return [f"brew upgrade {formula}"], []
         if system == "windows" and winget:
             return [f"winget upgrade --id {winget}"], []
-        if system == "windows" and tool in ("fvm", "sdkman"):
+        if system == "windows" and tool in ("fvm", "sdkman", "rbenv"):
             return [], [f"Lihat panduan install {tool} untuk Windows di situs resminya."]
         notes = ["Baca script-nya dulu."] if command.startswith("curl") else []
         return [command], notes
@@ -93,6 +97,8 @@ def _extra(tool: str, version: str, system: str, manager: str) -> tuple[list[str
     if tool in ("ruby", "gem", "bundler"):
         return _ruby(tool, version, system, manager)
     if tool in ("gcc", "perl"):
+        if tool == "gcc" and system == "mac" and manager != "brew":
+            return [], ["Apple clang ikut Command Line Tools: cek `softwareupdate --list`."]
         if manager == "apt":
             return ["sudo apt update", f"sudo apt install --only-upgrade {tool}"], ["Versi mengikuti isi repo apt."]
         if manager == "brew":
@@ -103,6 +109,12 @@ def _extra(tool: str, version: str, system: str, manager: str) -> tuple[list[str
 
 def _ruby(tool: str, version: str, system: str, manager: str) -> tuple[list[str], list[str]]:
     minor = ".".join(version.split(".")[:2])
+    if manager == "rbenv" and tool == "ruby":
+        _need_full(version)
+        return [f"rbenv install {version}", f"rbenv global {version}"], [
+            "Versi belum ada di `rbenv install -l`? Perbarui ruby-build: brew upgrade ruby-build",
+            "Project dengan .ruby-version tetap memakai versi itu. Kembali ke Ruby Apple: rbenv global system",
+        ]
     if manager == "macos":
         if tool == "ruby":
             return ["brew install ruby"], [
@@ -123,14 +135,35 @@ def _ruby(tool: str, version: str, system: str, manager: str) -> tuple[list[str]
     return [], [f"Pasang Ruby {version} lewat paket OS atau https://www.ruby-lang.org/en/downloads/"]
 
 
-def guide(tool: str, version: str, system: str, manager: str, arch: str) -> tuple[list[str], list[str]]:
-    """Return (commands, notes)."""
+def _java_cask(major: str) -> str:
+    """Temurin casks exist per LTS line; `temurin` is the newest release."""
+    number = int(major)
+    lts = number in (8, 11, 17) or (number >= 21 and (number - 21) % 4 == 0)
+    return f"temurin@{number}" if lts else "temurin"
+
+
+def guide(
+    tool: str, version: str, system: str, manager: str, arch: str, brew: tuple[str, bool] | None = None
+) -> tuple[list[str], list[str]]:
+    """Return (commands, notes).
+
+    `brew` = the formula installed now, and whether `brew upgrade` on it reaches `version`.
+    """
     if not VERSION.fullmatch(version):
         raise ValueError(f"Format versi tidak valid: {version!r}")
     parts = version.split("+")[0].split("-")[0].split(".")
     major = parts[0]
     minor = ".".join(parts[:2])
     sudo = "" if system == "windows" else "sudo "
+
+    if manager == "brew" and brew:
+        formula, in_place = brew
+        if in_place:
+            return [f"brew upgrade {formula}" + (" ruby-build" if tool == "rbenv" else "")], []
+        notes = ["Formula berversi bisa keg-only: ikuti petunjuk PATH dari brew."]
+        if tool == "node" and int(major) >= 25:
+            notes.append("Node 25 ke atas tidak membawa Corepack. Untuk pnpm/Yarn: npm install -g corepack, lalu corepack enable.")
+        return [f"brew install {formula.split('@')[0]}@{line_of(tool, version)}"], notes
 
     if extra := _extra(tool, version, system, manager):
         return extra
@@ -190,6 +223,8 @@ def guide(tool: str, version: str, system: str, manager: str, arch: str) -> tupl
             ]
         if manager == "brew":
             return ["brew upgrade python"], ["pip dari Homebrew ikut versi paket python."]
+        if manager == "macos":
+            return [], ["pip bawaan macOS jangan diubah. Pakai venv atau uv."]
         if manager == "uv":
             return [], ["Dengan uv, pip tidak perlu dipasang atau di-upgrade. Pakai `uv pip` atau `uv add`."]
         python = "py" if system == "windows" else "python3"
@@ -233,6 +268,8 @@ def guide(tool: str, version: str, system: str, manager: str, arch: str) -> tupl
         return steps, notes
 
     if tool == "python":
+        if manager == "pkg":
+            return [], [f"Python.org: unduh installer macOS versi {version} dari https://www.python.org/downloads/macos/ lalu buka."]
         if manager == "uv":
             return [f"uv python install {version}", f"uv python pin --global {version}"], [
                 "python3 bawaan sistem tidak berubah. Jalankan lewat `uv run`.",
@@ -253,7 +290,13 @@ def guide(tool: str, version: str, system: str, manager: str, arch: str) -> tupl
                 "sdk default java <IDENTIFIER>",
             ], [f"Ganti <IDENTIFIER> dengan baris versi {version} dari `sdk list java`, misalnya yang berakhiran -tem."]
         if manager == "brew":
-            return [f"brew install openjdk@{major}"], []
+            return [f"brew install openjdk@{major}"], ["openjdk dari Homebrew keg-only: ikuti petunjuk symlink dari brew."]
+        if manager == "pkg" and system == "mac":
+            return [], [
+                f"Unduh installer .pkg Java {version} dari https://adoptium.net/temurin/releases atau https://www.oracle.com/java/technologies/downloads/ lalu buka (minta password).",
+                f"Atau lewat Homebrew: brew install --cask {_java_cask(major)} (kalau cask sudah ada: brew upgrade --cask ...).",
+                "`java` memakai versi tertinggi yang terdaftar, atau yang ditunjuk JAVA_HOME.",
+            ]
         if manager == "winget":
             return [f"winget install --id EclipseAdoptium.Temurin.{major}.JDK"], []
         if manager == "apt":
@@ -283,6 +326,13 @@ def guide(tool: str, version: str, system: str, manager: str, arch: str) -> tupl
             return ["brew upgrade rust"], ["Homebrew tidak bisa memilih versi Rust tertentu."]
 
     if tool == "go":
+        if manager == "pkg" and system == "mac":
+            _need_full(version)
+            archive = f"go{version}.darwin-{arch}.pkg"
+            return [f"curl -fLO https://go.dev/dl/{archive}", f"shasum -a 256 {archive}", f"open {archive}"], [
+                "Cocokkan hasil shasum dengan daftar di https://go.dev/dl/ sebelum membuka installer.",
+                "Installer menimpa /usr/local/go, tidak ada yang perlu dihapus. Buka terminal baru, lalu `go version`.",
+            ]
         if manager == "manual":
             if system == "windows":
                 return [], ["Unduh installer .msi versi itu dari https://go.dev/dl/"]
@@ -295,7 +345,7 @@ def guide(tool: str, version: str, system: str, manager: str, arch: str) -> tupl
                 f"sudo tar -C /usr/local -xzf {archive}",
                 "go version",
             ], [
-                "Cocokkan checksum dengan `sha256sum` dan daftar di https://go.dev/dl/ sebelum ekstrak.",
+                f"Cocokkan checksum dengan `{'shasum -a 256' if system == 'mac' else 'sha256sum'}` dan daftar di https://go.dev/dl/ sebelum ekstrak.",
                 f"Pastikan /usr/local/go.before-{version} belum ada. Hapus setelah versi baru terbukti jalan.",
             ]
         if manager == "brew":
@@ -361,5 +411,9 @@ def guide(tool: str, version: str, system: str, manager: str, arch: str) -> tupl
             return [f"brew install php@{minor}"], []
         if manager == "winget":
             return [f"winget install --id PHP.PHP.{minor}"], []
+
+    if system == "mac" and manager in ("manual", "pkg"):
+        how = "lewat installer .pkg" if manager == "pkg" else "manual"
+        return [], [f"{tool} dipasang {how}. Unduh versi {version} dari situs resminya."]
 
     return [], [f"Belum ada panduan untuk {tool} dengan {manager!r} di {system}. Lihat situs resminya."]

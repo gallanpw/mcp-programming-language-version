@@ -252,6 +252,7 @@ GITHUB = {
     "luarocks": ("luarocks/luarocks", "v"),
     "fnm": ("Schniz/fnm", "v"),
     "fvm": ("leoafarias/fvm", ""),
+    "rbenv": ("rbenv/rbenv", "v"),
     "kotlin": ("JetBrains/kotlin", "v"),
 }
 

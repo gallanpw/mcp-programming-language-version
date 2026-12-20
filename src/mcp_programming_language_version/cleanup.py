@@ -5,7 +5,7 @@ import os
 import re
 from pathlib import Path
 
-from . import detect
+from . import detect, homebrew
 from .latest import line_of
 
 SYSTEM_BIN = Path("/usr/bin")
@@ -54,6 +54,11 @@ def _dotnet_remove(result: dict, version: str) -> str | None:
     return None
 
 
+def _rbenv_versions(managed: list[str]) -> list[str]:
+    """Versions from `rbenv versions`. The line for the system Ruby has no number."""
+    return [m[1] for line in managed if (m := re.match(r"\*?\s*(\d+\.\d+\.\d+)(?:\s|$)", line))]
+
+
 def _installed(result: dict) -> list[tuple[str, str]]:
     """(version, remove command) for every copy that is NOT the one in use."""
     tool = result["tool"]
@@ -69,6 +74,8 @@ def _installed(result: dict) -> list[tuple[str, str]]:
             if match and match[1] != current and "default" not in line:
                 found.append((match[1], f"{manager} uninstall {match[1]}"))
         return found
+    if tool == "ruby" and manager == "rbenv":
+        return [(v, f"rbenv uninstall {v}") for v in _rbenv_versions(managed) if v != current]
     if tool == "python" and manager == "uv":
         versions = {
             match[1]
@@ -110,7 +117,19 @@ def _installed(result: dict) -> list[tuple[str, str]]:
             for p in sorted(_fvm_versions().glob("*"))
             if p.is_dir() and p.name not in (active, current)
         ]
+    if manager == "brew":
+        return [
+            (version, f"brew uninstall {formula}")
+            for formula, version in homebrew.other_kegs(tool, result.get("path", ""))
+        ]
     return []
+
+
+def rust_channel(result: dict) -> str | None:
+    """`stable` when the active toolchain follows a channel, None when it is pinned to a version."""
+    active = next((m for m in result.get("managed_versions", []) if "active" in m), "")
+    match = re.match(r"(stable|beta|nightly)-(?!\d)", active)
+    return match[1] if match else None
 
 
 def old_versions(result: dict) -> list[dict]:
@@ -141,11 +160,14 @@ def remove_after_upgrade(result: dict, target: str) -> str | None:
         return None
     if tool == "node" and manager in ("fnm", "nvm"):
         return f"{manager} uninstall {current}"
+    if tool == "ruby" and manager == "rbenv" and current in _rbenv_versions(result.get("managed_versions", [])):
+        return f"rbenv uninstall {current}"
     if tool == "python" and manager == "uv" and "uv/python" in result.get("path", "").replace("\\", "/"):
         return f"uv python uninstall {current}"
     if tool == "rust" and manager == "rustup":
+        # `rustup update stable` replaces the toolchain in place, so there is no old one to remove.
         active = next((m for m in result.get("managed_versions", []) if "active" in m), None)
-        return f"rustup toolchain uninstall {active.split()[0]}" if active else None
+        return None if rust_channel(result) or not active else f"rustup toolchain uninstall {active.split()[0]}"
     if manager == "sdkman":
         root = detect.sdkman_root() / "candidates" / tool
         return f"sdk uninstall {tool} {os.path.basename(os.path.realpath(root / 'current'))}"
@@ -163,5 +185,10 @@ def remove_after_upgrade(result: dict, target: str) -> str | None:
             return None
         return f"sudo apt remove {tool}{line_of(tool, current)}" + ("-cli" if tool == "php" else "")
     if manager == "brew":
-        return f"brew cleanup {tool}"
+        path = result.get("path", "")
+        formula = homebrew.formula_of(tool, path)
+        if not formula or homebrew.is_dependency(path):
+            return None
+        action = "cleanup" if detect.brew_upgrades(tool, formula, current, target) else "uninstall"
+        return f"brew {action} {formula}"
     return None

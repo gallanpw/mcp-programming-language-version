@@ -4,6 +4,7 @@ import gzip
 import json
 import os
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -12,6 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+
+from . import homebrew
+from .latest import line_of
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,7 @@ TOOLS = {
     "fvm": Tool("Dart", ("fvm",), ("--version",), r"(\d+\.\d+\.\d+)"),
     "dart": Tool("Dart", ("dart",), ("--version",), r"Dart SDK version: (\d+\.\d+\.\d+)"),
     "flutter": Tool("Dart", ("flutter",), ("--version",), r"Flutter (\d+\.\d+\.\d+)"),
+    "rbenv": Tool("Ruby", ("rbenv",), ("--version",), r"rbenv (\d+\.\d+\.\d+)"),
     "ruby": Tool("Ruby", ("ruby",), ("--version",), r"ruby (\d+\.\d+\.\d+)"),
     "gem": Tool("Ruby", ("gem",), ("--version",), r"(\d+\.\d+\.\d+)"),
     "bundler": Tool("Ruby", ("bundle", "bundler"), ("--version",), r"(\d+\.\d+\.\d+)"),
@@ -65,7 +70,7 @@ TOOLS = {
 
 # Everything not listed here is a language or runtime.
 KINDS = {
-    **dict.fromkeys(("fnm", "nvm", "rustup", "dotnetup", "sdkman", "fvm", "corepack"), "version manager"),
+    **dict.fromkeys(("fnm", "nvm", "rustup", "dotnetup", "sdkman", "fvm", "corepack", "rbenv"), "version manager"),
     **dict.fromkeys(("npm", "pnpm", "yarn", "pip", "cargo", "maven", "gradle", "composer", "luarocks", "gem", "bundler"), "package manager"),
     "uv": "version + package manager",
     "bun": "runtime + package manager",
@@ -82,6 +87,7 @@ PREFERRED_MANAGERS = {
     "maven": "sdkman",
     "gradle": "sdkman",
     "flutter": "fvm",
+    "ruby": "rbenv",
 }
 
 
@@ -125,6 +131,10 @@ def _extra_dirs() -> list[str]:
         home / ".cargo/bin",
         home / ".dotnetup",
         home / ".local/share/dotnetup/dotnet",
+        home / "Library/Application Support/dotnetup/dotnet",  # macOS
+        Path("/usr/local/share/dotnet"),  # Microsoft's macOS installer
+        home / ".rbenv/shims",
+        home / ".rbenv/bin",
         *(home / f".sdkman/candidates/{c}/current/bin" for c in ("java", "kotlin", "maven", "gradle")),
         home / "fvm/bin",
         home / "fvm/default/bin",
@@ -156,6 +166,7 @@ def run(args: list[str], path: str) -> str:
     """Run a fixed command (never user input) and return stdout plus stderr."""
     env = {**os.environ, "PATH": path, "GOTOOLCHAIN": "local"}  # no toolchain downloads
     env.update(COREPACK_ENABLE_NETWORK="0", COREPACK_ENABLE_DOWNLOAD_PROMPT="0")  # same for Corepack
+    env["HOMEBREW_NO_AUTO_UPDATE"] = "1"  # `brew info` must not update anything
     env.pop("VIRTUAL_ENV", None)
     done = subprocess.run(
         args,
@@ -175,9 +186,12 @@ def detect_manager(path: str, system: str) -> str:
     rules = (
         # Before fnm and nvm: these live inside a Node install.
         ("corepack", ("/corepack/",)),
+        # Before the rest: `/cellar/fnm/` is a Homebrew formula, not something fnm manages.
+        ("brew", ("/cellar/",)),
         ("pnpm", ("/share/pnpm/", "/library/pnpm/", "/appdata/local/pnpm/")),
         ("fnm", ("/fnm/", "fnm_multishells")),
         ("nvm", ("/.nvm/", "/nvm/")),
+        ("rbenv", ("/.rbenv/",)),
         # Global npm packages. Homebrew formulas live under /cellar/ instead.
         ("npm", ("/opt/homebrew/lib/node_modules/", "/appdata/roaming/npm/")),
         ("uv", ("/uv/python/",)),
@@ -187,11 +201,13 @@ def detect_manager(path: str, system: str) -> str:
         ("rustup", ("/.cargo/bin/",)),
         ("bun", ("/.bun/",)),
         ("deno", ("/.deno/",)),
-        ("brew", ("/opt/homebrew/", "/cellar/", "/linuxbrew/")),
+        ("brew", ("/opt/homebrew/", "/linuxbrew/")),
     )
     for name, needles in rules:
         if any(needle in p for needle in needles):
             return name
+    if system == "mac" and pkg_place(path) is not None:
+        return "pkg"
     if system == "windows":
         return "winget" if "program files" in p else "unknown"
     if p.startswith(("/usr/local/", "/opt/")):
@@ -199,6 +215,54 @@ def detect_manager(path: str, system: str) -> str:
     if system == "linux" and p.startswith(("/usr/bin/", "/bin/", "/usr/lib/", "/usr/share/")):
         return "apt" if shutil.which("apt-get") else "system"
     return "unknown"
+
+
+RECEIPTS = Path("/var/db/receipts")
+# macOS installer packages: what they fill, their receipt, and whether the receipt must exist.
+# It must where a tarball lands in the same place, such as /usr/local/go.
+PKG_PLACES = (
+    ("/usr/local/go/", "org.golang.go", True),
+    ("/usr/local/bin/node", "org.nodejs.node.pkg", True),
+    ("/Library/Java/JavaVirtualMachines/", "*jdk*", False),
+    ("/Library/Frameworks/Python.framework/", "org.python.Python.PythonFramework-*", False),
+    ("/usr/local/share/dotnet/", "com.microsoft.dotnet*", False),
+)
+
+
+def pkg_place(path: str) -> list[Path] | None:
+    """Receipts of the installer that fills this path. None when no installer package owns it."""
+    for prefix, pattern, needs_receipt in PKG_PLACES:
+        if path == prefix or (prefix.endswith("/") and path.startswith(prefix)):
+            found = sorted(RECEIPTS.glob(f"{pattern}.plist"))
+            if found or not needs_receipt:
+                return found
+    return None
+
+
+def pkg_day(path: str) -> str | None:
+    for receipt in pkg_place(path) or []:
+        try:
+            data = plistlib.loads(receipt.read_bytes())
+        except (OSError, ValueError):
+            continue
+        day = data.get("InstallDate")
+        if hasattr(day, "date") and str(data.get("InstallPrefixPath", "")).strip("/") in path:
+            return day.date().isoformat()
+    return None
+
+
+def installer_script(path: str, manager: str) -> str | None:
+    """Tools that came from the vendor's curl script, which leave a receipt or a known place."""
+    name = Path(path).name
+    if (manager, name) in (("rustup", "rustup"), ("dotnetup", "dotnetup")):
+        return "dipasang lewat skrip curl resmi"
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    try:  # cargo-dist installers (uv) write <config>/<name>/<name>-receipt.json
+        data = json.loads((config / name / f"{name}-receipt.json").read_text(encoding="utf-8"))
+        same_folder = Path(data["install_prefix"]) == Path(path).parent
+        return "dipasang lewat skrip curl resmi" if data["provider"]["source"] == "cargo-dist" and same_folder else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def apt_package(path: str) -> dict | None:
@@ -276,11 +340,81 @@ def installed_how(package: str) -> str:
     return f"ikut otomatis saat `{short}` ({day})"
 
 
+def brew_candidate(formula: str) -> str | None:
+    """Version Homebrew can install now, from its local metadata. It can trail the newest release."""
+    path = search_path()
+    brew = shutil.which("brew", path=path)
+    if not brew:
+        return None
+    try:
+        output = run([brew, "info", "--json=v2", "--formula", formula], path)
+        data, _ = json.JSONDecoder().raw_decode(output[output.index("{") :])  # warnings may follow
+        return data["formulae"][0]["versions"]["stable"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def rbenv_versions() -> list[str]:
+    """Ruby versions ruby-build knows how to build. It trails the newest release."""
+    path = search_path()
+    exe = shutil.which("rbenv", path=path)
+    if not exe:
+        return []
+    try:
+        return re.findall(r"^\s*(\d+\.\d+\.\d+)\s*$", run([exe, "install", "-l"], path), re.MULTILINE)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+# Tools where Homebrew keeps one formula per release line, such as php@8.4.
+BREW_LINES = ("node", "python", "java", "go", "php", "ruby", "lua")
+
+
+def brew_upgrades(tool: str, formula: str, current: str, target: str) -> bool:
+    """True when `brew upgrade <formula>` gets to `target`, false when it needs another formula."""
+    if tool not in BREW_LINES or line_of(tool, current) == line_of(tool, target):
+        return True
+    if "@" in formula:
+        return False
+    offered = brew_candidate(formula)
+    return bool(offered) and line_of(tool, offered) == line_of(tool, target)
+
+
+# /usr/bin/java only forwards to a registered JDK.
+JAVA_STUB = "/usr/bin/java"
+JAVA_HOME_TOOL = "/usr/libexec/java_home"
+
+
+def java_behind_stub() -> str | None:
+    """The `java` the macOS stub would start: JAVA_HOME first, then java_home. None without a JDK."""
+    homes = [os.environ.get("JAVA_HOME")]
+    if not homes[0]:
+        try:
+            homes = run([JAVA_HOME_TOOL], search_path()).splitlines()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    for home in homes:
+        if home and home.startswith("/") and (Path(home) / "bin/java").is_file():
+            return str(Path(home) / "bin/java")
+    return None
+
+
+def registered_jdk_bins() -> list[str]:
+    """bin folders of every JDK macOS knows about."""
+    try:
+        output = run([JAVA_HOME_TOOL, "-V"], search_path())
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [f"{home}/bin" for home in re.findall(r'" (/.+)$', output, re.MULTILINE)]
+
+
 # Keg-only Homebrew formulas are not linked into bin, so look for them directly.
 BREW_OPT = (Path("/opt/homebrew/opt"), Path("/usr/local/opt"))
 KEGS = ("ruby", "ruby@*", "python@*", "openjdk", "openjdk@*", "node@*", "php@*", "lua@*", "go@*")
 # On macOS these only open an install dialog until the Command Line Tools are there.
 CLT_SHIMS = {"python3", "pip3", "gcc"}
+CLT_ORIGIN = "bawaan Command Line Tools Apple"
+APPLE_CLANG = "Ini Apple clang dari Command Line Tools, bukan GCC."
 
 
 def keg_dirs() -> list[str]:
@@ -300,16 +434,27 @@ def other_installs(tool: Tool, active: str | None) -> list[dict]:
     """Further copies next to the one in use, such as the macOS Ruby beside Homebrew's."""
     seen = {os.path.realpath(active)} if active else set()
     path = search_path()
+    folders = [*path.split(os.pathsep), *keg_dirs()]
+    if "java" in tool.commands:
+        seen.add(JAVA_STUB)  # not an install of its own
+        folders += registered_jdk_bins()
+    # One command per folder: `bundle` and `bundler` side by side are the same install.
+    skip = os.path.dirname(active) if active else None
+    candidates = [
+        next((exe for c in tool.commands if (exe := shutil.which(c, path=folder))), None)
+        for folder in folders
+        if folder != skip
+    ]
+    if "gcc" in tool.commands:  # Homebrew GCC is installed as gcc-15, gcc-14, ...
+        candidates += [str(p) for root in BREW_OPT for p in sorted(root.glob("gcc*/bin/gcc-[0-9]*"))]
     found = []
-    for folder in [*path.split(os.pathsep), *keg_dirs()]:
-        for command in tool.commands:
-            exe = shutil.which(command, path=folder)
-            if not exe or (real := os.path.realpath(exe)) in seen or needs_command_line_tools(exe):
-                continue
-            seen.add(real)
-            copy = {"path": real, "origin": origin(real, detect_manager(real, current_os()), current_os())}
-            _read_version(copy, tool, exe, path)
-            found.append(copy)
+    for exe in candidates:
+        if not exe or (real := os.path.realpath(exe)) in seen or needs_command_line_tools(exe):
+            continue
+        seen.add(real)
+        copy = {"path": real, "origin": origin(real, detect_manager(real, current_os()), current_os())}
+        _read_version(copy, tool, exe, path)
+        found.append(copy)
     return found
 
 
@@ -320,9 +465,16 @@ def origin(path: str, manager: str, system: str) -> str:
             return "bawaan instalasi Linux (wajib, jangan dihapus)"
         return installed_how(info["package"])
     if system == "mac" and path.startswith(("/usr/bin/", "/bin/")):
-        return "bawaan macOS"
+        return CLT_ORIGIN if Path(path).name in CLT_SHIMS else "bawaan macOS"
     if manager == "brew":
-        return "dipasang lewat Homebrew"
+        return homebrew.origin(path)
+    if manager == "pkg":
+        day = pkg_day(path)
+        return "dipasang lewat installer .pkg" + (f" ({day})" if day else "")
+    if script := installer_script(path, manager):
+        return script
+    if manager in ("fnm", "uv", "sdkman", "dotnetup", "rustup", "nvm", "fvm", "rbenv"):
+        return f"dipasang lewat {manager}"
     return "dipasang sendiri"
 
 
@@ -377,6 +529,7 @@ def managed_versions(manager: str, tool: str = "java") -> list[str]:
         "uv": ["uv", "python", "list", "--only-installed"],
         "rustup": ["rustup", "toolchain", "list"],
         "dotnetup": ["dotnet", "--list-sdks"],
+        "rbenv": ["rbenv", "versions"],
     }
     if manager not in commands:
         return []
@@ -397,18 +550,27 @@ def inspect_nvm() -> dict | None:
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     roots = [Path(configured)] if configured else [Path.home() / ".nvm", config / "nvm"]
     root = next((r for r in roots if (r / "nvm.sh").is_file()), None)
-    if not root:
+    brewed = None
+    if not root and current_os() == "mac":
+        brewed = next((o / "nvm" for o in BREW_OPT if (o / "nvm/nvm.sh").is_file()), None)
+    if not root and not brewed:
         return None
-    try:
-        version = json.loads((root / "package.json").read_text())["version"]
-    except (OSError, ValueError, KeyError):
-        version = None
+    if root:
+        script, manager = root / "nvm.sh", "manual"
+        try:
+            version = json.loads((root / "package.json").read_text())["version"]
+        except (OSError, ValueError, KeyError):
+            version = None
+    else:
+        script, manager = Path(os.path.realpath(brewed / "nvm.sh")), "brew"
+        found = homebrew.keg(str(script))
+        version = found[2].split("_")[0] if found else None
     return {
         "installed": True,
         "version": version,
-        "path": str(root / "nvm.sh"),
-        "manager": "manual",
-        "managed_versions": sorted(p.name for p in (root / "versions/node").glob("v*")),
+        "path": str(script),
+        "manager": manager,
+        "managed_versions": sorted(p.name for p in ((root or roots[0]) / "versions/node").glob("v*")),
     }
 
 
@@ -441,6 +603,8 @@ def _read_version(result: dict, tool: Tool, exe: str, path: str) -> None:
     except (OSError, subprocess.TimeoutExpired) as error:
         result["error"] = str(error)
         return
+    if "Apple clang" in output:
+        result["note"] = APPLE_CLANG
     if match := re.search(tool.pattern, output):
         result["version"] = match.group(1)
     else:
@@ -460,6 +624,10 @@ def inspect(name: str) -> dict:
     if exe and needs_command_line_tools(exe):
         result["note"] = "Hanya shim macOS. Pasang Command Line Tools: xcode-select --install"
         exe = None
+    if name == "java" and current_os() == "mac" and exe == JAVA_STUB:
+        exe = java_behind_stub()
+        if not exe:
+            result["note"] = "Hanya stub macOS, belum ada JDK."
     if current_os() == "mac" and (others := other_installs(tool, exe)):
         result["other_installs"] = others
     if exe:

@@ -1,5 +1,6 @@
 import json
 import os
+import plistlib
 import sys
 from datetime import datetime
 from typing import get_args
@@ -8,7 +9,7 @@ import anyio
 import pytest
 from mcp import Client, StdioServerParameters
 
-from mcp_programming_language_version import cleanup, detect, latest, project, server, upgrade
+from mcp_programming_language_version import cleanup, detect, homebrew, latest, project, server, upgrade
 
 
 @pytest.mark.parametrize(
@@ -511,3 +512,326 @@ def test_mac_shim_without_command_line_tools(monkeypatch):
     monkeypatch.setattr(detect, "run", lambda args, path: "xcode-select: error: unable to get active developer directory")
     assert detect.needs_command_line_tools("/usr/bin/python3")
     assert not detect.needs_command_line_tools("/usr/bin/ruby")
+
+
+def _script(path, line):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\necho '{line}'\n")
+    path.chmod(0o755)
+    return path
+
+
+def _keg(cellar, formula, version, requested=True):
+    folder = cellar / formula / version
+    (folder / "bin").mkdir(parents=True)
+    (folder / "INSTALL_RECEIPT.json").write_text(json.dumps({"installed_on_request": requested}))
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/opt/homebrew/Cellar/fnm/1.39.0/bin/fnm", "brew"),
+        ("/usr/local/Cellar/dotnetup/1.0.0/bin/dotnetup", "brew"),
+        ("/Library/Java/JavaVirtualMachines/jdk-25.jdk/Contents/Home/bin/java", "pkg"),
+    ],
+)
+def test_detect_manager_on_mac(path, expected):
+    assert detect.detect_manager(path, "mac") == expected
+
+
+def test_homebrew_dependencies_and_other_kegs(monkeypatch, tmp_path):
+    cellar = tmp_path / "Cellar"
+    php = str(_keg(cellar, "php@8.4", "8.4.27_1") / "bin/php")
+    _keg(cellar, "php@8.2", "8.2.35_1")
+    _keg(cellar, "php@8.1", "8.1.0", requested=False)
+    jdk = str(_keg(cellar, "openjdk", "26.0.1", requested=False) / "bin/java")
+    assert homebrew.formula_of("java", jdk) == "openjdk"
+    assert homebrew.formula_of("npm", str(cellar / "node/24.0.0/bin/npm")) is None
+    assert "dependensi" in detect.origin(jdk, "brew", "mac")
+    assert detect.origin(php, "brew", "mac") == "dipasang lewat Homebrew"
+
+    monkeypatch.setattr(detect, "brew_candidate", lambda formula: None)
+    found = {"tool": "php", "version": "8.4.27", "manager": "brew", "path": php}
+    assert [item["command"] for item in cleanup.old_versions(found)] == ["brew uninstall php@8.2"]
+    assert cleanup.remove_after_upgrade(found, "8.4.28") == "brew cleanup php@8.4"
+    assert cleanup.remove_after_upgrade(found, "8.6.0") == "brew uninstall php@8.4"
+    dependency = {"tool": "java", "version": "26.0.1", "manager": "brew", "path": jdk}
+    assert cleanup.remove_after_upgrade(dependency, "26.0.2") is None
+
+
+def test_homebrew_only_suggests_what_it_has(monkeypatch, tmp_path):
+    php = str(_keg(tmp_path / "Cellar", "php@8.4", "8.4.27_1") / "bin/php")
+    found = {"tool": "php", "installed": True, "version": "8.4.27", "manager": "brew", "path": php}
+    info = {"latest": "8.6.1", "lines": {"8.4": {"latest": "8.4.29"}, "8.6": {"latest": "8.6.1"}}}
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    monkeypatch.setattr(detect, "has_manager", lambda name: True)
+    monkeypatch.setattr(detect, "inspect_all", lambda names: [found])
+    monkeypatch.setattr(detect, "brew_candidate", {"php@8.4": "8.4.28", "php@8.6": "8.6.0"}.get)
+    monkeypatch.setattr(server, "latest", lambda tool: info)
+    [result] = server.check_versions(["php"])
+    same, newest = result["update"]["options"]
+    assert (same["target"], same["commands"]) == ("8.4.28", ["brew upgrade php@8.4"])
+    assert (newest["target"], newest["commands"]) == ("8.6.0", ["brew install php@8.6"])
+    assert newest["remove_old"] == "brew uninstall php@8.4"
+    monkeypatch.setattr(detect, "brew_candidate", lambda formula: "8.4.27")
+    [result] = server.check_versions(["php"])
+    assert result["update"]["options"] == [] and "Homebrew" in result["update"]["not_in_repo"][0]
+
+
+@pytest.fixture
+def java_stub(monkeypatch, tmp_path):
+    """A Mac where /usr/bin/java is only the stub."""
+    stub = _script(tmp_path / "system/java", "Unable to locate a Java Runtime")
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    monkeypatch.setattr(detect, "search_path", lambda: str(stub.parent))
+    monkeypatch.setattr(detect, "JAVA_STUB", str(stub))
+    monkeypatch.setattr(detect, "JAVA_HOME_TOOL", str(tmp_path / "no-java_home"))
+    monkeypatch.setattr(detect, "BREW_OPT", ())
+    monkeypatch.setattr(detect, "has_manager", lambda name: False)
+    monkeypatch.delenv("JAVA_HOME", raising=False)
+
+
+def test_mac_java_stub_is_followed_to_the_jdk(java_stub, monkeypatch, tmp_path):
+    missing = detect.inspect("java")
+    assert not missing["installed"] and "stub" in missing["note"]
+    real = _script(tmp_path / "jdk/bin/java", 'java version "25.0.1"')
+    monkeypatch.setenv("JAVA_HOME", str(tmp_path / "jdk"))
+    found = detect.inspect("java")
+    assert found["version"] == "25.0.1" and found["path"] == os.path.realpath(real)
+    assert "other_installs" not in found
+
+
+def test_mac_installer_jdk_upgrade(monkeypatch):
+    path = "/Library/Java/JavaVirtualMachines/jdk-25.jdk/Contents/Home/bin/java"
+    found = {"installed": True, "tool": "java", "version": "25.0.1", "manager": "pkg", "path": path}
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    monkeypatch.setattr(detect, "has_manager", lambda name: False)
+    monkeypatch.setattr(detect, "inspect", lambda name: found)
+    result = server.upgrade_guide("java", "25.0.5")
+    assert result["commands"] == []
+    assert "adoptium.net" in result["notes"][0] and "brew install --cask temurin@25" in result["notes"][1]
+    assert "temurin@" not in server.upgrade_guide("java", "27.0.1")["notes"][1]
+    assert cleanup.remove_after_upgrade(found, "25.0.5") is None
+
+
+def test_mac_system_pip_and_apple_clang(monkeypatch, tmp_path):
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    assert detect.origin("/usr/bin/pip3", "unknown", "mac") == detect.CLT_ORIGIN
+    pip = {"installed": True, "version": "21.2.4", "manager": "unknown", "origin": detect.CLT_ORIGIN}
+    monkeypatch.setattr(detect, "inspect", lambda name: pip)
+    assert server.upgrade_guide("pip", "26.0")["commands"] == []
+    clang = {}
+    _script(tmp_path / "gcc", "Apple clang version 17.0.0")
+    detect._read_version(clang, detect.TOOLS["gcc"], str(tmp_path / "gcc"), str(tmp_path))
+    assert clang == {"note": detect.APPLE_CLANG, "version": "17.0.0"}
+
+
+def test_mac_guides_without_the_usual_manager(monkeypatch):
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    monkeypatch.setattr(detect, "has_manager", lambda name: True)
+    monkeypatch.setattr(detect, "inspect", lambda name: {"installed": False})
+    assert server.upgrade_guide("maven", "3.9.0")["commands"] == ["brew install maven"]
+    commands, notes = upgrade.guide("dotnet", "10.0.405", "mac", "manual", "arm64")
+    assert not commands and "Belum ada panduan" not in notes[0]
+    _, notes = upgrade.guide("go", "1.27.5", "mac", "manual", "arm64")
+    assert "shasum -a 256" in notes[0]
+
+
+def test_mac_bundle_and_bundler_are_one_install(monkeypatch, tmp_path):
+    for command in ("bundle", "bundler"):
+        _script(tmp_path / command, "Bundler version 1.17.2")
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    monkeypatch.setattr(detect, "search_path", lambda: str(tmp_path))
+    monkeypatch.setattr(detect, "BREW_OPT", ())
+    assert "other_installs" not in detect.inspect("bundler")
+
+
+def test_mac_nvm_from_homebrew(monkeypatch, tmp_path):
+    keg = _keg(tmp_path / "Cellar", "nvm", "0.40.3")
+    (keg / "nvm.sh").write_text("")
+    (tmp_path / "opt").mkdir()
+    (tmp_path / "opt/nvm").symlink_to(keg)
+    (tmp_path / "home/versions/node/v24.1.0").mkdir(parents=True)
+    monkeypatch.setenv("NVM_DIR", str(tmp_path / "home"))
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    monkeypatch.setattr(detect, "BREW_OPT", (tmp_path / "opt",))
+    found = detect.inspect("nvm")
+    assert (found["version"], found["manager"], found["managed_versions"]) == ("0.40.3", "brew", ["v24.1.0"])
+
+
+def test_mac_dotnetup_dir_is_searched(monkeypatch, tmp_path):
+    folder = tmp_path / "Library/Application Support/dotnetup/dotnet"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(detect.Path, "home", lambda: tmp_path)
+    assert str(folder) in detect._extra_dirs()
+
+
+def _receipt(folder, name, prefix="/", day=datetime(2026, 10, 25, 10, 26)):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{name}.plist").write_bytes(plistlib.dumps({"InstallDate": day, "InstallPrefixPath": prefix}))
+
+
+@pytest.fixture
+def receipts(monkeypatch, tmp_path):
+    folder = tmp_path / "receipts"
+    monkeypatch.setattr(detect, "RECEIPTS", folder)
+    return folder
+
+
+def test_go_pkg_needs_its_receipt(receipts):
+    path = "/usr/local/go/bin/go"
+    assert detect.detect_manager(path, "mac") == "manual"  # a tarball lands in the same place
+    _receipt(receipts, "org.golang.go")
+    assert detect.detect_manager(path, "mac") == "pkg"
+    assert detect.detect_manager(path, "linux") == "manual"
+    assert detect.origin(path, "pkg", "mac") == "dipasang lewat installer .pkg (2026-10-25)"
+
+
+def test_jdk_pkg_date_comes_from_its_own_receipt(receipts):
+    _receipt(receipts, "com.oracle.jdk-25.0.1", "Library/Java/JavaVirtualMachines/jdk-25.jdk", datetime(2025, 11, 15))
+    _receipt(receipts, "net.temurin.21.jdk", "Library/Java/JavaVirtualMachines/temurin-21.jdk", datetime(2026, 1, 2))
+    java = "/Library/Java/JavaVirtualMachines/jdk-25.jdk/Contents/Home/bin/java"
+    assert detect.origin(java, "pkg", "mac") == "dipasang lewat installer .pkg (2025-11-15)"
+
+
+def test_pkg_guides_for_go_and_python():
+    commands, notes = upgrade.guide("go", "1.27.5", "mac", "pkg", "arm64")
+    assert commands == [
+        "curl -fLO https://go.dev/dl/go1.27.5.darwin-arm64.pkg",
+        "shasum -a 256 go1.27.5.darwin-arm64.pkg",
+        "open go1.27.5.darwin-arm64.pkg",
+    ]
+    assert "tidak ada yang perlu dihapus" in notes[1]
+    commands, notes = upgrade.guide("python", "3.14.1", "mac", "pkg", "arm64")
+    assert not commands and "python.org" in notes[0]
+    commands, notes = upgrade.guide("node", "26.1.0", "mac", "pkg", "arm64")
+    assert not commands and ".pkg" in notes[0]
+
+
+def test_curl_installed_tools_are_recognised(monkeypatch, tmp_path):
+    bin_dir = tmp_path / ".local/bin"
+    bin_dir.mkdir(parents=True)
+    (tmp_path / ".config/uv").mkdir(parents=True)
+    receipt = {"provider": {"source": "cargo-dist"}, "install_prefix": str(bin_dir)}
+    (tmp_path / ".config/uv/uv-receipt.json").write_text(json.dumps(receipt))
+    monkeypatch.setattr(detect.Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    assert detect.origin(str(bin_dir / "uv"), "unknown", "mac") == "dipasang lewat skrip curl resmi"
+    assert detect.origin("/elsewhere/uv", "unknown", "mac") == "dipasang sendiri"
+    assert detect.origin("/home/a/.cargo/bin/rustup", "rustup", "mac") == "dipasang lewat skrip curl resmi"
+    assert detect.origin("/home/a/.dotnetup/dotnetup", "dotnetup", "mac") == "dipasang lewat skrip curl resmi"
+    assert detect.origin("/home/a/.local/share/fnm/node-versions/v24/installation/bin/node", "fnm", "mac") == "dipasang lewat fnm"
+
+
+def test_rust_channel_updates_in_place(monkeypatch):
+    stable = {
+        "installed": True, "tool": "rust", "version": "1.99.1", "manager": "rustup", "version_manager": "rustup",
+        "managed_versions": ["stable-aarch64-apple-darwin (active, default)"],
+    }
+    monkeypatch.setattr(detect, "inspect", lambda name: stable)
+    result = server.upgrade_guide("rust", "1.100.1")
+    assert result["commands"] == ["rustup update stable"]
+    assert cleanup.remove_after_upgrade(stable, "1.100.1") is None
+    pinned = {**stable, "managed_versions": ["1.99.1-aarch64-apple-darwin (active, default)", "stable-aarch64-apple-darwin"]}
+    monkeypatch.setattr(detect, "inspect", lambda name: pinned)
+    assert server.upgrade_guide("rust", "1.100.1")["commands"][0] == "rustup toolchain install 1.100.1"
+    assert cleanup.remove_after_upgrade(pinned, "1.100.1") == "rustup toolchain uninstall 1.99.1-aarch64-apple-darwin"
+
+
+def test_leftovers_dead_links_and_stale_receipts(monkeypatch, receipts, tmp_path):
+    from mcp_programming_language_version import leftovers
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("pnpm", "pnpx", "node", "python3.13t", "python3t-config", "gemini", "openclaw"):
+        (bin_dir / name).symlink_to(tmp_path / "gone")
+    (bin_dir / "yarn").symlink_to(bin_dir / "node")  # also dead, since node is
+    (bin_dir / "composer").write_text("")
+    monkeypatch.setattr(leftovers, "BIN", bin_dir)
+    monkeypatch.setattr(leftovers, "FRAMEWORKS", tmp_path / "frameworks")
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    (tmp_path / "frameworks/3.13").mkdir(parents=True)
+    for version in ("3.12", "3.13"):
+        _receipt(receipts, f"org.python.Python.PythonFramework-{version}")
+        _receipt(receipts, f"org.python.Python.PythonUnixTools-{version}")
+    _receipt(receipts, "org.nodejs.npm.pkg")
+
+    assert [p.name for p in leftovers.dead_links("pnpm")] == ["pnpm", "pnpx"]
+    assert [p.name for p in leftovers.dead_links("python")] == ["python3.13t", "python3t-config"]
+    assert [p.name for p in leftovers.dead_links("gem")] == []  # gemini is not gem's
+    python = leftovers.warnings("python")
+    assert "sudo rm" in python[0] and "python3.13t" in python[0]
+    assert "Python.org 3.12" in python[1] and "pkgutil --forget org.python.Python.PythonFramework-3.12" in python[1]
+    assert not any("3.13" in w for w in python[1:])
+    node = leftovers.warnings("node")
+    assert "org.nodejs.npm.pkg" in node[1]
+    monkeypatch.setattr(detect, "current_os", lambda: "linux")
+    assert leftovers.warnings("node") == []
+
+
+@pytest.fixture
+def rbenv_home(monkeypatch, tmp_path):
+    """Ruby 4.0.10 chosen with rbenv, Apple's Ruby still in /usr/bin."""
+    shims = tmp_path / ".rbenv/shims"
+    _script(shims / "ruby", "ruby 4.0.10 (2026-11-19 revision a704b7cd95) +PRISM [arm64-darwin24]")
+    _script(tmp_path / "bin/ruby", "ruby 2.6.10p210 (2022-04-12 revision 67958)")
+    rbenv = tmp_path / "bin/rbenv"
+    rbenv.write_text(
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'rbenv 1.3.2';;\n"
+        "  versions) printf '  system\\n* 4.0.10 (set by x)\\n  3.4.13\\n';;\n"
+        "  install) printf '3.4.13\\n4.0.10\\n';;\nesac\n"
+    )
+    rbenv.chmod(0o755)
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    monkeypatch.setattr(detect, "search_path", lambda: f"{shims}:{tmp_path}/bin")
+    monkeypatch.setattr(detect, "BREW_OPT", ())
+    return tmp_path
+
+
+def test_rbenv_ruby_beside_the_system_ruby(rbenv_home):
+    found = detect.inspect("ruby")
+    assert (found["version"], found["manager"], found["version_manager"]) == ("4.0.10", "rbenv", "rbenv")
+    assert found["origin"] == "dipasang lewat rbenv"
+    assert found["managed_versions"] == ["system", "* 4.0.10 (set by x)", "3.4.13"]
+    assert [copy["version"] for copy in found["other_installs"]] == ["2.6.10"]
+    assert [item["command"] for item in cleanup.old_versions(found)] == ["rbenv uninstall 3.4.13"]
+    assert cleanup.remove_after_upgrade(found, "4.1.0") == "rbenv uninstall 4.0.10"
+    assert detect.rbenv_versions() == ["3.4.13", "4.0.10"]
+
+
+def test_rbenv_guides():
+    commands, notes = upgrade.guide("ruby", "4.1.0", "mac", "rbenv", "arm64")
+    assert commands == ["rbenv install 4.1.0", "rbenv global 4.1.0"]
+    assert any("ruby-build" in note for note in notes)
+    with pytest.raises(ValueError):
+        upgrade.guide("ruby", "4.1", "mac", "rbenv", "arm64")
+    assert upgrade.guide("rbenv", "1.4.0", "mac", "brew", "arm64", ("rbenv", True))[0] == ["brew upgrade rbenv ruby-build"]
+    assert upgrade.guide("rbenv", "1.4.0", "linux", "self", "amd64")[0] == ['git -C "$(rbenv root)" pull']
+
+
+def test_rbenv_only_suggests_what_ruby_build_can_build(monkeypatch):
+    found = {"tool": "ruby", "installed": True, "version": "3.4.2", "manager": "rbenv", "version_manager": "rbenv"}
+    info = {"latest": "4.0.11", "lines": {"3.4": {"latest": "3.4.14"}, "4.0": {"latest": "4.0.11"}}}
+    monkeypatch.setattr(detect, "inspect_all", lambda names: [found])
+    monkeypatch.setattr(detect, "rbenv_versions", lambda: ["3.4.13", "4.0.10"])
+    monkeypatch.setattr(server, "latest", lambda tool: info)
+    [result] = server.check_versions(["ruby"])
+    assert [(o["type"], o["target"]) for o in result["update"]["options"]] == [("same_line", "3.4.13"), ("latest", "4.0.10")]
+    assert result["update"]["options"][0]["commands"] == ["rbenv install 3.4.13", "rbenv global 3.4.13"]
+    monkeypatch.setattr(detect, "rbenv_versions", lambda: ["3.4.2"])
+    [result] = server.check_versions(["ruby"])
+    assert result["update"]["options"] == [] and "ruby-build" in result["update"]["not_in_repo"][0]
+
+
+def test_apple_ruby_with_rbenv_installed_but_not_on_path(monkeypatch):
+    found = {"installed": True, "version": "2.6.10", "manager": "unknown", "origin": "bawaan macOS", "version_manager": "rbenv"}
+    monkeypatch.setattr(detect, "inspect", lambda name: found)
+    monkeypatch.setattr(detect, "current_os", lambda: "mac")
+    assert server.upgrade_guide("ruby", "4.0.10")["commands"] == ["rbenv install 4.0.10", "rbenv global 4.0.10"]
+
+
+def test_rbenv_shims_are_searched_without_a_shell_path(monkeypatch, tmp_path):
+    (tmp_path / ".rbenv/shims").mkdir(parents=True)
+    monkeypatch.setattr(detect.Path, "home", lambda: tmp_path)
+    assert str(tmp_path / ".rbenv/shims") in detect._extra_dirs()

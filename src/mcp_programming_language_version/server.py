@@ -8,14 +8,14 @@ from typing import Literal
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
-from . import cleanup, detect, project, upgrade
+from . import cleanup, detect, homebrew, leftovers, project, upgrade
 from .latest import NO_SOURCE, latest, line_of
 
 ToolName = Literal[
     "node", "npm", "pnpm", "yarn", "nvm", "pip", "bun", "deno", "typescript", "python", "go", "rust",
     "dotnet", "java", "lua", "luarocks", "php", "composer", "fnm", "corepack", "uv", "rustup", "cargo",
     "dotnetup", "sdkman", "maven", "gradle", "kotlin", "fvm", "dart", "flutter", "gcc", "perl",
-    "ruby", "gem", "bundler",
+    "ruby", "gem", "bundler", "rbenv",
 ]
 OsName = Literal["linux", "mac", "windows"]
 
@@ -34,12 +34,14 @@ def check_versions(tools: list[ToolName] | None = None, check_updates: bool = Tr
 
     Saran update ada di `update` (butuh internet). Tampilkan SEMUA `update.options` ke user:
     `same_line` = patch di jalur yang sedang dipakai (misalnya tetap Node 24), `lts` = LTS terbaru,
-    `latest` = rilis terbaru. `update.not_in_repo` = sudah rilis tapi belum bisa dipasang lewat apt. `update.current_line` = status dukungan jalur sekarang.
+    `latest` = rilis terbaru. `update.not_in_repo` = sudah rilis tapi belum bisa dipasang lewat apt, Homebrew, atau ruby-build. `update.current_line` = status dukungan jalur sekarang.
     `check_updates=false` untuk cek lokal saja.
 
     Cara melaporkan: SEMUA tool masuk tabel (termasuk yang tidak perlu update), dikelompokkan per
     `language`, dengan `kind` (runtime, package manager, version manager) dan `origin`
-    (ikut instalasi Linux, dipasang user, atau ikut otomatis oleh perintah apa; tampilkan apa adanya).
+    (bawaan OS, dipasang user, atau ikut otomatis sebagai dependensi; tampilkan apa adanya).
+    `warnings` = sisa yang tertinggal (link rusak, receipt installer); tampilkan beserta perintahnya.
+    `note` = catatan penting, misalnya `gcc` di macOS sebenarnya Apple clang; tampilkan juga.
     `other_installs` (macOS) = salinan lain di komputer yang sama; tampilkan juga. Kalau ada `managed_versions`, sebutkan versi yang aktif
     berasal dari mana, misalnya Python sistem vs Python dari uv.
     Sertakan juga perintah hapus: `cleanup` = versi lama yang masih tersimpan (`superseded` = aman
@@ -50,6 +52,8 @@ def check_versions(tools: list[ToolName] | None = None, check_updates: bool = Tr
     for result in results:
         if old := cleanup.old_versions(result):
             result["cleanup"] = old
+        if found := leftovers.warnings(result["tool"]):
+            result["warnings"] = found
     if check_updates:
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(_add_update, results))
@@ -108,6 +112,10 @@ def _suggest(result: dict, current: str) -> dict:
 
     options = []
     from_apt = tool in APT_PACKAGES and result.get("manager") == "apt"
+    buildable = detect.rbenv_versions() if tool == "ruby" and result.get("version_manager") == "rbenv" else []
+    formula = None
+    if result.get("manager") == "brew" and not result.get("version_manager"):
+        formula = homebrew.formula_of(tool, result.get("path", ""))
     for kind, target in wanted:
         if from_apt and have[: len(_numbers(target))] < _numbers(target):
             package = APT_PACKAGES[tool].format(line=line_of(tool, target))
@@ -118,6 +126,28 @@ def _suggest(result: dict, current: str) -> dict:
                 )
                 continue
             if _numbers(offered) < _numbers(target):
+                target = offered
+        if buildable and have[: len(_numbers(target))] < _numbers(target):
+            same_line = [v for v in buildable if line_of(tool, v) == line_of(tool, target) and _numbers(v) > have]
+            best = max(same_line, key=_numbers, default=None)
+            if not best:
+                update.setdefault("not_in_repo", []).append(
+                    f"{target} sudah rilis, tapi ruby-build belum bisa memasangnya. Coba `brew upgrade ruby-build`."
+                )
+                continue
+            if _numbers(best) < _numbers(target):
+                target = best
+        if formula and have[: len(_numbers(target))] < _numbers(target):
+            name = formula
+            if not detect.brew_upgrades(tool, formula, current, target):
+                name = f"{homebrew.NAMES.get(tool, tool)}@{line_of(tool, target)}"
+            offered = detect.brew_candidate(name)
+            if offered and _numbers(offered) <= have:
+                update.setdefault("not_in_repo", []).append(
+                    f"{target} sudah rilis, tapi Homebrew belum punya yang lebih baru (formula {name}: {offered}). Coba `brew update`."
+                )
+                continue
+            if offered and _numbers(offered) < _numbers(target):
                 target = offered
         newer = have[: len(_numbers(target))] < _numbers(target)
         if newer and target not in (option["target"] for option in options):
@@ -180,14 +210,27 @@ def _plan(tool: str, version: str, system: str, current: dict) -> dict:
     corepack = current.get("corepack", {})
     if current.get("installed") is False and corepack.get("available"):
         manager = "corepack"
-    if current.get("origin") == "bawaan macOS" and tool in ("ruby", "gem", "bundler"):
+    if current.get("origin") == "bawaan macOS" and tool in ("ruby", "gem", "bundler") and not current.get("version_manager"):
         manager = "macos"  # Apple's Ruby is left alone
+    if tool == "pip" and current.get("origin") == detect.CLT_ORIGIN:
+        manager = "macos"  # and Apple's pip too
     manager = manager or upgrade.DEFAULT_MANAGERS[system].get(tool, "self")
     # No pip here but uv is: `python3 -m pip` would only fail.
     if tool == "pip" and current.get("installed") is False and detect.has_manager("uv"):
         manager = "uv"
-    commands, notes = upgrade.guide(tool, version, system, manager, _arch(system))
     path = current.get("path", "")
+    brew = None
+    if manager == "brew" and (formula := homebrew.formula_of(tool, path)):
+        brew = (formula, detect.brew_upgrades(tool, formula, current.get("version") or "", version))
+    commands, notes = upgrade.guide(tool, version, system, manager, _arch(system), brew)
+    if tool == "rust" and manager == "rustup" and (channel := cleanup.rust_channel(current)):
+        commands = [f"rustup update {channel}"]
+        notes = [f"Toolchain {channel} mengikuti rilis terbaru di channel itu, tidak perlu menyebut versi."]
+    if system == "mac" and system == detect.current_os():
+        if current.get("installed") is False:
+            commands = [c.replace("brew upgrade ", "brew install ") for c in commands]
+        if any(c.startswith("brew ") for c in commands) and not detect.has_manager("brew"):
+            notes = [*notes, "Homebrew belum terpasang di komputer ini: https://brew.sh"]
     if path.startswith("/") and path.rsplit("/", 1)[-1] == tool:
         # sudo may not search /usr/local/bin, and -H keeps root-owned files out of the user's home.
         commands, notes = ([t.replace(f"sudo {tool} ", f"sudo -H {path} ") for t in texts] for texts in (commands, notes))
